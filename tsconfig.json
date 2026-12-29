@@ -39,6 +39,7 @@
     "node_modules",
     "mobile",
     "tests",
+    "Her0-direct-source-clean",
     "hero-direct-source-clean",
     "hero-direct-src-tests-migrations"
   ]

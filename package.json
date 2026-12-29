@@ -9,7 +9,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint",
+    "lint": "eslint .",
     "test": "node --import ./tests/alias-loader.mjs --test tests/*.test.ts"
   },
   "dependencies": {
@@ -27,6 +27,8 @@
     "@types/nodemailer": "^8.0.2",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^16.5.2",
     "tailwindcss": "^4.1.0",
     "typescript": "^5.7.2"
   }
