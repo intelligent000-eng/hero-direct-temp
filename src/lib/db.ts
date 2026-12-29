@@ -672,37 +672,43 @@ async function ensureSchema(): Promise<void> {
     `;
 
     await sql`
-      CREATE OR REPLACE FUNCTION hero_direct_enforce_lead_cap()
-      RETURNS TRIGGER
-      LANGUAGE plpgsql
-      AS $$
-      DECLARE
-        current_count INTEGER;
-        lead_cap INTEGER;
+      DO $$
       BEGIN
-        PERFORM pg_advisory_xact_lock(hashtext('claim_lead:' || NEW.lead_id));
-        SELECT LEAST(max_cap, 3) INTO lead_cap FROM leads WHERE id = NEW.lead_id;
-        IF lead_cap IS NULL THEN
-          RAISE EXCEPTION 'LEAD_NOT_FOUND';
-        END IF;
-        SELECT COUNT(*)::int INTO current_count FROM lead_claims WHERE lead_id = NEW.lead_id;
-        IF current_count >= lead_cap THEN
-          RAISE EXCEPTION 'LEAD_CAP_REACHED';
-        END IF;
-        RETURN NEW;
-      END;
-      $$
-    `;
+        PERFORM pg_advisory_xact_lock(hashtext('hero_direct_schema_trigger_v1'));
 
-    await sql`
-      DROP TRIGGER IF EXISTS trg_lead_claims_cap ON lead_claims
-    `;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_proc WHERE proname = 'hero_direct_enforce_lead_cap'
+        ) THEN
+          EXECUTE $sql$
+            CREATE FUNCTION hero_direct_enforce_lead_cap()
+            RETURNS TRIGGER
+            LANGUAGE plpgsql
+            AS $fn$
+            DECLARE
+              current_count INTEGER;
+              lead_cap INTEGER;
+            BEGIN
+              PERFORM pg_advisory_xact_lock(hashtext('claim_lead:' || NEW.lead_id));
+              SELECT LEAST(max_cap, 3) INTO lead_cap FROM leads WHERE id = NEW.lead_id;
+              IF lead_cap IS NULL THEN
+                RAISE EXCEPTION 'LEAD_NOT_FOUND';
+              END IF;
+              SELECT COUNT(*)::int INTO current_count FROM lead_claims WHERE lead_id = NEW.lead_id;
+              IF current_count >= lead_cap THEN
+                RAISE EXCEPTION 'LEAD_CAP_REACHED';
+              END IF;
+              RETURN NEW;
+            END;
+            $fn$;
+          $sql$;
+        END IF;
 
-    await sql`
-      CREATE TRIGGER trg_lead_claims_cap
-      BEFORE INSERT ON lead_claims
-      FOR EACH ROW
-      EXECUTE FUNCTION hero_direct_enforce_lead_cap()
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_trigger WHERE tgname = 'trg_lead_claims_cap'
+        ) THEN
+          EXECUTE 'CREATE TRIGGER trg_lead_claims_cap BEFORE INSERT ON lead_claims FOR EACH ROW EXECUTE FUNCTION hero_direct_enforce_lead_cap()';
+        END IF;
+      END $$;
     `;
 
     await sql`
@@ -745,6 +751,8 @@ async function ensureSchema(): Promise<void> {
         pol TEXT;
         r TEXT;
       BEGIN
+        PERFORM pg_advisory_xact_lock(hashtext('hero_direct_schema_rls_v1'));
+
         FOREACH tbl IN ARRAY ARRAY[
           'contractors',
           'leads',
@@ -761,14 +769,25 @@ async function ensureSchema(): Promise<void> {
           'site_visits'
         ]
         LOOP
-          EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+          IF EXISTS (
+            SELECT 1 FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = tbl AND NOT c.relrowsecurity
+          ) THEN
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+          END IF;
+
           pol := 'deny_all_public_' || tbl;
-          EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol, tbl);
-          EXECUTE format(
-            'CREATE POLICY %I ON public.%I AS RESTRICTIVE FOR ALL TO PUBLIC USING (FALSE) WITH CHECK (FALSE)',
-            pol,
-            tbl
-          );
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_policies
+            WHERE schemaname = 'public' AND tablename = tbl AND policyname = pol
+          ) THEN
+            EXECUTE format(
+              'CREATE POLICY %I ON public.%I AS RESTRICTIVE FOR ALL TO PUBLIC USING (FALSE) WITH CHECK (FALSE)',
+              pol,
+              tbl
+            );
+          END IF;
         END LOOP;
 
         FOREACH r IN ARRAY ARRAY['anon', 'authenticated']
