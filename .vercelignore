@@ -1,0 +1,13 @@
+/node_modules
+/.next
+/data
+/.vercel
+/mobile
+/tests
+/hero-direct-source-clean
+/hero-direct-src-tests-migrations
+.env*.local
+*.tsbuildinfo
+*.zip
+Vercel application specific password.jpg
+vercel-recovery-codes*
