@@ -1462,4 +1462,526 @@ describe("Hero.direct Stripe payment & lead-allocation integrity", () => {
     assert.equal(state.contractors.get("pro-2")!.lead_credits, 1);
     assert.equal(state.stripeWebhookEvents.has("evt_broken_email_webhook"), true);
   });
+
+  it("12. HD-001: PaymentIntent uniqueness blocks binding the same stripe_payment_intent_id across different orders", async () => {
+    const o1Res = await createCheckoutRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/checkout",
+        "pro-1",
+        "Hero Pro 1",
+        { method: "POST", body: { packId: "pack_single", paymentMethod: "credit_card" } }
+      )
+    );
+    const { order: order1 } = (await o1Res.json()) as { order: { id: string } };
+    const s1 = mockSessions.get("cs_test_1")!;
+    s1.payment_status = "paid";
+    s1.amount_total = 2500;
+    s1.currency = "cad";
+
+    const okRes = await confirmStripeRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/stripe/confirm",
+        "pro-1",
+        "Hero Pro 1",
+        { method: "POST", body: { sessionId: "cs_test_1" } }
+      )
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(state.paymentOrders.get(order1.id)!.stripe_payment_intent_id, "pi_test_1");
+
+    // Second order cannot be confirmed or bound with already-bound pi_test_1
+    const o2Res = await createCheckoutRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/checkout",
+        "pro-2",
+        "Hero Pro 2",
+        { method: "POST", body: { packId: "pack_single", paymentMethod: "credit_card" } }
+      )
+    );
+    assert.equal(o2Res.status, 200);
+    const s2 = mockSessions.get("cs_test_2")!;
+    s2.payment_status = "paid";
+    s2.amount_total = 2500;
+    s2.currency = "cad";
+    s2.payment_intent = "pi_test_1";
+
+    const dupPiConfirm = await confirmStripeRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/stripe/confirm",
+        "pro-2",
+        "Hero Pro 2",
+        { method: "POST", body: { sessionId: "cs_test_2" } }
+      )
+    );
+    assert.equal(dupPiConfirm.status, 409);
+    assert.equal(state.contractors.get("pro-2")!.lead_credits, 0);
+  });
+
+  it("13. HD-002: Tracks refund credit shortfalls, protects pending refund credits, and recovers deficit on future top-up", async () => {
+    const c1 = await createCheckoutRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/checkout",
+        "pro-3",
+        "Hero Pro 3",
+        { method: "POST", body: { packId: "pack_starter", paymentMethod: "credit_card" } }
+      )
+    );
+    const { order: starterOrder } = (await c1.json()) as { order: { id: string } };
+    const s1 = mockSessions.get("cs_test_1")!;
+    s1.payment_status = "paid";
+    s1.amount_total = 10000;
+    s1.currency = "cad";
+    await confirmStripeRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/stripe/confirm",
+        "pro-3",
+        "Hero Pro 3",
+        { method: "POST", body: { sessionId: "cs_test_1" } }
+      )
+    );
+    assert.equal(state.contractors.get("pro-3")!.lead_credits, 4);
+
+    // Pro requests partial refund for 2 credits -> reserves those 2 credits while refund_requested
+    const reqRes = await requestRefundRoute(
+      makeContractorRequest(
+        `https://www.hero-direct.ca/api/payments/${starterOrder.id}/refund`,
+        "pro-3",
+        "Hero Pro 3",
+        { method: "POST", body: { amountCadCents: 5000, creditsToReturn: 2, reason: "Test reserve" } }
+      ),
+      { params: Promise.resolve({ id: starterOrder.id }) }
+    );
+    assert.equal(reqRes.status, 200);
+
+    // Spend the 2 unreserved credits -> succeeds, leaving 2 credits reserved
+    state.leads.set("lead-2", { ...state.leads.get("lead-1")!, id: "lead-2" });
+    state.leads.set("lead-3", { ...state.leads.get("lead-1")!, id: "lead-3" });
+    assert.equal((await claimLeadSlotInDb("lead-1", "pro-3")).status, "ok");
+    assert.equal((await claimLeadSlotInDb("lead-2", "pro-3")).status, "ok");
+    // 3rd claim tries to spend the 2 credits reserved for pending refund -> blocked!
+    const blockedReservedClaim = await claimLeadSlotInDb("lead-3", "pro-3");
+    assert.equal(blockedReservedClaim.status, "insufficient_credits");
+
+    // Simulate external full refund via Stripe Dashboard when only 2 credits remain (2-credit shortfall)
+    mockRefundList.push({
+      id: "re_shortfall_1",
+      amount: 10000,
+      status: "succeeded",
+      reason: "requested_by_customer",
+      created: 1700000500,
+    });
+    const whRefund = await stripeWebhookRoute(
+      buildSignedWebhookRequest({
+        id: "evt_shortfall_refund_1",
+        type: "charge.refunded",
+        data: {
+          object: {
+            id: "ch_pi_test_1",
+            payment_intent: "pi_test_1",
+            amount_refunded: 10000,
+          },
+        },
+      })
+    );
+    assert.equal(whRefund.status, 200);
+    assert.equal(state.contractors.get("pro-3")!.lead_credits, 0);
+    assert.equal(state.contractors.get("pro-3")!.credit_deficit, 2);
+    assert.equal(state.paymentRefunds[0].credits_deducted, 2);
+    assert.equal(state.paymentRefunds[0].credit_shortfall, 2);
+    const updatedOrder = await getPaymentOrderByIdFromDb({ orderId: starterOrder.id });
+    assert.equal(updatedOrder?.shortfallCredits, 2);
+    assert.equal(updatedOrder?.refundedCredits, 4);
+
+    // When Pro purchases another 4-credit Starter Pack, 2 deficit credits are clawed back automatically
+    const topupRes = await createCheckoutRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/checkout",
+        "pro-3",
+        "Hero Pro 3",
+        { method: "POST", body: { packId: "pack_starter", paymentMethod: "debit_card" } }
+      )
+    );
+    assert.equal(topupRes.status, 200);
+    const s2 = mockSessions.get("cs_test_2")!;
+    s2.payment_status = "paid";
+    s2.amount_total = 10000;
+    s2.currency = "cad";
+    await confirmStripeRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/stripe/confirm",
+        "pro-3",
+        "Hero Pro 3",
+        { method: "POST", body: { sessionId: "cs_test_2" } }
+      )
+    );
+    assert.equal(state.contractors.get("pro-3")!.credit_deficit, 0);
+    assert.equal(state.contractors.get("pro-3")!.lead_credits, 2);
+  });
+
+  it("14. HD-003: Out-of-order Stripe dispute webhooks preserve terminal states, timestamps, and accurate credit balances", async () => {
+    // Case A: closed (won, created: 2000) arrives BEFORE created (1000), funds_withdrawn (1100), updated (1200)
+    await createCheckoutRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/checkout",
+        "pro-4",
+        "Hero Pro 4",
+        { method: "POST", body: { packId: "pack_starter", paymentMethod: "credit_card" } }
+      )
+    );
+    const sWon = mockSessions.get("cs_test_1")!;
+    sWon.payment_status = "paid";
+    sWon.amount_total = 10000;
+    sWon.currency = "cad";
+    await confirmStripeRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/stripe/confirm",
+        "pro-4",
+        "Hero Pro 4",
+        { method: "POST", body: { sessionId: "cs_test_1" } }
+      )
+    );
+    const wonOrderId = sWon.metadata!.orderId;
+
+    await stripeWebhookRoute(
+      buildSignedWebhookRequest({
+        id: "evt_ooo_won_closed",
+        type: "charge.dispute.closed",
+        created: 2000,
+        data: {
+          object: {
+            id: "dp_ooo_won",
+            payment_intent: "pi_test_1",
+            amount: 10000,
+            status: "won",
+            reason: "general",
+          },
+        },
+      })
+    );
+    await stripeWebhookRoute(
+      buildSignedWebhookRequest({
+        id: "evt_ooo_won_created",
+        type: "charge.dispute.created",
+        created: 1000,
+        data: {
+          object: {
+            id: "dp_ooo_won",
+            payment_intent: "pi_test_1",
+            amount: 10000,
+            status: "needs_response",
+            reason: "general",
+          },
+        },
+      })
+    );
+    await stripeWebhookRoute(
+      buildSignedWebhookRequest({
+        id: "evt_ooo_won_withdrawn",
+        type: "charge.dispute.funds_withdrawn",
+        created: 1100,
+        data: {
+          object: {
+            id: "dp_ooo_won",
+            payment_intent: "pi_test_1",
+            amount: 10000,
+            status: "under_review",
+            reason: "general",
+          },
+        },
+      })
+    );
+
+    const wonAfterLate = await getPaymentOrderByIdFromDb({ orderId: wonOrderId });
+    assert.equal(wonAfterLate?.status, "paid");
+    assert.equal(wonAfterLate?.disputeStatus, "won");
+    assert.equal(wonAfterLate?.disputeCreditsHeld, 0);
+    assert.equal(state.contractors.get("pro-4")!.lead_credits, 4);
+    assert.equal(state.paymentDisputes.get("dp_ooo_won")?.status, "won");
+
+    // Case B: closed (lost, created: 2000) arrives BEFORE created (1000) & updated (1200)
+    await createCheckoutRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/checkout",
+        "pro-5",
+        "Hero Pro 5",
+        { method: "POST", body: { packId: "pack_starter", paymentMethod: "debit_card" } }
+      )
+    );
+    const sLost = mockSessions.get("cs_test_2")!;
+    sLost.payment_status = "paid";
+    sLost.amount_total = 10000;
+    sLost.currency = "cad";
+    await confirmStripeRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/stripe/confirm",
+        "pro-5",
+        "Hero Pro 5",
+        { method: "POST", body: { sessionId: "cs_test_2" } }
+      )
+    );
+    const lostOrderId = sLost.metadata!.orderId;
+
+    await stripeWebhookRoute(
+      buildSignedWebhookRequest({
+        id: "evt_ooo_lost_closed",
+        type: "charge.dispute.closed",
+        created: 2000,
+        data: {
+          object: {
+            id: "dp_ooo_lost",
+            payment_intent: "pi_test_2",
+            amount: 10000,
+            status: "lost",
+            reason: "fraudulent",
+          },
+        },
+      })
+    );
+    assert.equal(state.contractors.get("pro-5")!.lead_credits, 0);
+
+    await stripeWebhookRoute(
+      buildSignedWebhookRequest({
+        id: "evt_ooo_lost_created",
+        type: "charge.dispute.created",
+        created: 1000,
+        data: {
+          object: {
+            id: "dp_ooo_lost",
+            payment_intent: "pi_test_2",
+            amount: 10000,
+            status: "needs_response",
+            reason: "fraudulent",
+          },
+        },
+      })
+    );
+    const lostAfterLate = await getPaymentOrderByIdFromDb({ orderId: lostOrderId });
+    assert.equal(lostAfterLate?.status, "disputed");
+    assert.equal(lostAfterLate?.disputeStatus, "lost");
+    assert.equal(lostAfterLate?.disputeCreditsHeld, 4);
+    assert.equal(state.contractors.get("pro-5")!.lead_credits, 0);
+    assert.equal(state.paymentDisputes.get("dp_ooo_lost")?.status, "lost");
+
+    // Case C: Non-terminal stale updated (created: 120) arriving AFTER newer updated (created: 150) does not regress status
+    await createCheckoutRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/checkout",
+        "pro-1",
+        "Hero Pro 1",
+        { method: "POST", body: { packId: "pack_single", paymentMethod: "credit_card" } }
+      )
+    );
+    const sStale = mockSessions.get("cs_test_3")!;
+    sStale.payment_status = "paid";
+    sStale.amount_total = 2500;
+    sStale.currency = "cad";
+    await confirmStripeRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/stripe/confirm",
+        "pro-1",
+        "Hero Pro 1",
+        { method: "POST", body: { sessionId: "cs_test_3" } }
+      )
+    );
+    const staleOrderId = sStale.metadata!.orderId;
+
+    await stripeWebhookRoute(
+      buildSignedWebhookRequest({
+        id: "evt_stale_newer",
+        type: "charge.dispute.updated",
+        created: 150,
+        data: {
+          object: {
+            id: "dp_stale_1",
+            payment_intent: "pi_test_3",
+            amount: 2500,
+            status: "under_review",
+            reason: "fraudulent",
+          },
+        },
+      })
+    );
+    await stripeWebhookRoute(
+      buildSignedWebhookRequest({
+        id: "evt_stale_older",
+        type: "charge.dispute.updated",
+        created: 120,
+        data: {
+          object: {
+            id: "dp_stale_1",
+            payment_intent: "pi_test_3",
+            amount: 2500,
+            status: "needs_response",
+            reason: "fraudulent",
+          },
+        },
+      })
+    );
+    const staleOrder = await getPaymentOrderByIdFromDb({ orderId: staleOrderId });
+    assert.equal(staleOrder?.disputeStatus, "under_review");
+    assert.equal(state.paymentDisputes.get("dp_stale_1")?.status, "under_review");
+  });
+
+  it("15. P0 Lead Claim Atomicity: same-pro duplicate claim race and 1-credit multi-lead fanout serialize without double deduction", async () => {
+    // A) Same contractor with 5 credits fires 5 simultaneous claim requests for lead-1
+    state.contractors.get("pro-1")!.lead_credits = 5;
+    const sameLeadRace = await Promise.all(
+      [1, 2, 3, 4, 5].map(() =>
+        claimLeadRoute(
+          makeContractorRequest(
+            "https://www.hero-direct.ca/api/leads/lead-1/claim",
+            "pro-1",
+            "Hero Pro 1",
+            { method: "POST" }
+          ),
+          { params: Promise.resolve({ id: "lead-1" }) }
+        )
+      )
+    );
+    const sameStatuses = sameLeadRace.map((r) => r.status);
+    assert.equal(sameStatuses.filter((s) => s === 200).length, 1);
+    assert.equal(sameStatuses.filter((s) => s === 409).length, 4);
+    assert.equal(state.contractors.get("pro-1")!.lead_credits, 4);
+    assert.equal(
+      state.leadClaims.filter((c) => c.lead_id === "lead-1" && c.contractor_id === "pro-1")
+        .length,
+      1
+    );
+
+    // B) Contractor pro-2 with strictly 1 credit races across 5 distinct leads simultaneously
+    state.contractors.get("pro-2")!.lead_credits = 1;
+    const fanoutLeadIds = ["lead-f1", "lead-f2", "lead-f3", "lead-f4", "lead-f5"];
+    for (const lid of fanoutLeadIds) {
+      state.leads.set(lid, { ...state.leads.get("lead-1")!, id: lid });
+    }
+    const fanoutRace = await Promise.all(
+      fanoutLeadIds.map((lid) =>
+        claimLeadRoute(
+          makeContractorRequest(
+            `https://www.hero-direct.ca/api/leads/${lid}/claim`,
+            "pro-2",
+            "Hero Pro 2",
+            { method: "POST" }
+          ),
+          { params: Promise.resolve({ id: lid }) }
+        )
+      )
+    );
+    const fanoutStatuses = fanoutRace.map((r) => r.status);
+    assert.equal(fanoutStatuses.filter((s) => s === 200).length, 1);
+    assert.equal(fanoutStatuses.filter((s) => s === 402).length, 4);
+    assert.equal(state.contractors.get("pro-2")!.lead_credits, 0);
+    assert.equal(
+      state.leadClaims.filter((c) => c.contractor_id === "pro-2").length,
+      1
+    );
+  });
+
+  it("16. P1 Stripe Webhook Concurrency: parallel interleaved created/withdrawn/closed(won) dispute webhooks converge cleanly", async () => {
+    const co = await createCheckoutRoute(
+      makeContractorRequest(
+        "https://www.hero-direct.ca/api/payments/checkout",
+        "pro-4",
+        "Hero Pro 4",
+        { method: "POST", body: { packId: "pack_starter", paymentMethod: "credit_card" } }
+      )
+    );
+    const { order } = (await co.json()) as { order: { id: string } };
+    const session = mockSessions.get("cs_test_1")!;
+    session.payment_status = "paid";
+    session.amount_total = 10000;
+    session.currency = "cad";
+
+    // Race confirm + checkout.session.completed + async duplicate checkout.session.completed simultaneously
+    const settleRace = await Promise.all([
+      confirmStripeRoute(
+        makeContractorRequest(
+          "https://www.hero-direct.ca/api/payments/stripe/confirm",
+          "pro-4",
+          "Hero Pro 4",
+          { method: "POST", body: { sessionId: "cs_test_1" } }
+        )
+      ),
+      stripeWebhookRoute(
+        buildSignedWebhookRequest({
+          id: "evt_conc_paid_a",
+          type: "checkout.session.completed",
+          data: { object: session },
+        })
+      ),
+      stripeWebhookRoute(
+        buildSignedWebhookRequest({
+          id: "evt_conc_paid_a",
+          type: "checkout.session.completed",
+          data: { object: session },
+        })
+      ),
+    ]);
+    for (const r of settleRace) {
+      assert.equal(r.status, 200);
+    }
+    assert.equal(state.contractors.get("pro-4")!.lead_credits, 4);
+
+    // Fire created, funds_withdrawn, and closed(won) simultaneously in parallel
+    const disputeRace = await Promise.all([
+      stripeWebhookRoute(
+        buildSignedWebhookRequest({
+          id: "evt_conc_disp_created",
+          type: "charge.dispute.created",
+          created: 1000,
+          data: {
+            object: {
+              id: "dp_conc_1",
+              payment_intent: "pi_test_1",
+              amount: 10000,
+              status: "needs_response",
+              reason: "general",
+            },
+          },
+        })
+      ),
+      stripeWebhookRoute(
+        buildSignedWebhookRequest({
+          id: "evt_conc_disp_withdrawn",
+          type: "charge.dispute.funds_withdrawn",
+          created: 1100,
+          data: {
+            object: {
+              id: "dp_conc_1",
+              payment_intent: "pi_test_1",
+              amount: 10000,
+              status: "under_review",
+              reason: "general",
+            },
+          },
+        })
+      ),
+      stripeWebhookRoute(
+        buildSignedWebhookRequest({
+          id: "evt_conc_disp_won",
+          type: "charge.dispute.closed",
+          created: 2000,
+          data: {
+            object: {
+              id: "dp_conc_1",
+              payment_intent: "pi_test_1",
+              amount: 10000,
+              status: "won",
+              reason: "general",
+            },
+          },
+        })
+      ),
+    ]);
+    for (const r of disputeRace) {
+      assert.equal(r.status, 200);
+    }
+
+    const settledOrder = await getPaymentOrderByIdFromDb({ orderId: order.id });
+    assert.equal(settledOrder?.status, "paid");
+    assert.equal(settledOrder?.disputeStatus, "won");
+    assert.equal(settledOrder?.disputeCreditsHeld, 0);
+    assert.equal(state.contractors.get("pro-4")!.lead_credits, 4);
+    assert.equal(state.paymentDisputes.get("dp_conc_1")?.status, "won");
+  });
 });

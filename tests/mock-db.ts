@@ -16,6 +16,7 @@ export interface MockContractor {
   dispatch_email: string;
   dispatch_phone: string;
   lead_credits: number;
+  credit_deficit?: number;
   is_demo: boolean;
 }
 
@@ -66,6 +67,7 @@ export interface MockPaymentOrder {
   notes: string;
   refunded_amount_cad_cents: number;
   refunded_credits: number;
+  shortfall_credits?: number;
   requested_refund_cad_cents: number;
   requested_refund_credits: number;
   refund_reason: string;
@@ -90,6 +92,7 @@ export interface MockPaymentRefund {
   stripe_refund_id: string | null;
   amount_cad_cents: number;
   credits_deducted: number;
+  credit_shortfall: number;
   source: string;
   reason: string;
   created_at: string;
@@ -102,9 +105,12 @@ export interface MockPaymentDispute {
   charge_id: string;
   amount_cad_cents: number;
   credits_held: number;
+  credit_shortfall: number;
   status: string;
   reason: string;
   funds_withdrawn: boolean;
+  last_event_created: number;
+  last_action: string;
   created_at: string;
   updated_at: string;
   closed_at: string | null;
@@ -225,6 +231,26 @@ export function createMockSql(state: MockState) {
     }
 
     if (
+      q.includes("AS reserved_refund_credits") &&
+      q.includes("FROM contractors c")
+    ) {
+      const contractorId = String(values[0]);
+      const c = state.contractors.get(contractorId);
+      if (!c || c.status !== "verified") return [];
+      const reserved = Array.from(state.paymentOrders.values())
+        .filter((po) => po.contractor_id === c.id && po.status === "refund_requested")
+        .reduce((sum, po) => sum + Number(po.requested_refund_credits ?? 0), 0);
+      return [
+        {
+          id: c.id,
+          business_name: c.business_name,
+          lead_credits: c.lead_credits,
+          reserved_refund_credits: reserved,
+        },
+      ];
+    }
+
+    if (
       q.includes("SELECT id, business_name, lead_credits FROM contractors") &&
       q.includes("status = 'verified'")
     ) {
@@ -280,7 +306,10 @@ export function createMockSql(state: MockState) {
       const lead = state.leads.get(leadId);
       const contractor = state.contractors.get(contractorId);
       if (!lead || !contractor || contractor.status !== "verified") return [];
-      if (contractor.lead_credits < 1) return [];
+      const reserved = Array.from(state.paymentOrders.values())
+        .filter((po) => po.contractor_id === contractor.id && po.status === "refund_requested")
+        .reduce((sum, po) => sum + Number(po.requested_refund_credits ?? 0), 0);
+      if (contractor.lead_credits - reserved < 1 || contractor.lead_credits < 1) return [];
       const alreadyClaimed = state.leadClaims.some(
         (cl) => cl.lead_id === leadId && cl.contractor_id === contractorId
       );
@@ -371,6 +400,7 @@ export function createMockSql(state: MockState) {
         notes: String(notes ?? ""),
         refunded_amount_cad_cents: 0,
         refunded_credits: 0,
+        shortfall_credits: 0,
         requested_refund_cad_cents: 0,
         requested_refund_credits: 0,
         refund_reason: "",
@@ -547,7 +577,21 @@ export function createMockSql(state: MockState) {
         ) {
           return [];
         }
-        return [{ ...joinOrderRow(order), contractor_credits: c.lead_credits }];
+        const otherReserved = Array.from(state.paymentOrders.values())
+          .filter(
+            (po2) =>
+              po2.contractor_id === c.id &&
+              po2.status === "refund_requested" &&
+              po2.id !== order.id
+          )
+          .reduce((sum, po2) => sum + Number(po2.requested_refund_credits ?? 0), 0);
+        return [
+          {
+            ...joinOrderRow(order),
+            contractor_credits: c.lead_credits,
+            other_reserved_credits: otherReserved,
+          },
+        ];
       }
 
       return [
@@ -605,11 +649,21 @@ export function createMockSql(state: MockState) {
       ) {
         return [];
       }
+      if (piOverride) {
+        for (const existing of state.paymentOrders.values()) {
+          if (existing.id !== po.id && existing.stripe_payment_intent_id === String(piOverride)) {
+            throw new Error("duplicate key value violates unique constraint idx_payment_orders_stripe_payment_intent");
+          }
+        }
+      }
       po.status = "paid";
       po.paid_at = new Date().toISOString();
       if (sessionOverride) po.stripe_session_id = String(sessionOverride);
       if (piOverride) po.stripe_payment_intent_id = String(piOverride);
-      c.lead_credits += po.credits;
+      const deficit = c.credit_deficit ?? 0;
+      const clawback = Math.min(deficit, po.credits);
+      c.credit_deficit = Math.max(0, deficit - clawback);
+      c.lead_credits += po.credits - clawback;
       return [{ lead_credits: c.lead_credits }];
     }
 
@@ -638,11 +692,21 @@ export function createMockSql(state: MockState) {
       ) {
         return [];
       }
+      if (piOverride) {
+        for (const existing of state.paymentOrders.values()) {
+          if (existing.id !== po.id && existing.stripe_payment_intent_id === String(piOverride)) {
+            throw new Error("duplicate key value violates unique constraint idx_payment_orders_stripe_payment_intent");
+          }
+        }
+      }
       po.status = "paid";
       po.paid_at = new Date().toISOString();
       if (sessionOverride) po.stripe_session_id = String(sessionOverride);
       if (piOverride) po.stripe_payment_intent_id = String(piOverride);
-      c.lead_credits += po.credits;
+      const deficit = c.credit_deficit ?? 0;
+      const clawback = Math.min(deficit, po.credits);
+      c.credit_deficit = Math.max(0, deficit - clawback);
+      c.lead_credits += po.credits - clawback;
       return [{ lead_credits: c.lead_credits }];
     }
 
@@ -739,20 +803,31 @@ export function createMockSql(state: MockState) {
         }
       }
 
+      const actualDeductedCredits = Math.min(c.lead_credits, appliedCredits);
+      const unrecoveredShortfall = Math.max(0, appliedCredits - c.lead_credits);
       const shortfallOk = allowShortfall || appliedCredits <= c.lead_credits;
       const contractorBalanceSnapshot = c.lead_credits;
 
       let committedDelta = 0;
       let committedCredits = 0;
+      let committedShortfall = 0;
       let updatedBalance: number | null = null;
 
       if (!dupRefund && appliedDeltaCents > 0 && shortfallOk) {
+        if (piOverride) {
+          for (const existing of state.paymentOrders.values()) {
+            if (existing.id !== po.id && existing.stripe_payment_intent_id === piOverride) {
+              throw new Error("duplicate key value violates unique constraint idx_payment_orders_stripe_payment_intent");
+            }
+          }
+        }
         state.paymentRefunds.push({
           id: refundRecordId,
           order_id: orderId,
           stripe_refund_id: stripeRefundId,
           amount_cad_cents: appliedDeltaCents,
-          credits_deducted: appliedCredits,
+          credits_deducted: actualDeductedCredits,
+          credit_shortfall: unrecoveredShortfall,
           source,
           reason: cleanReason,
           created_at: new Date().toISOString(),
@@ -761,7 +836,8 @@ export function createMockSql(state: MockState) {
         po.status = isFullAfter ? "refunded" : "partially_refunded";
         po.refunded_at = new Date().toISOString();
         po.refunded_amount_cad_cents += appliedDeltaCents;
-        po.refunded_credits += appliedCredits;
+        po.refunded_credits += actualDeductedCredits + unrecoveredShortfall;
+        po.shortfall_credits = (po.shortfall_credits ?? 0) + unrecoveredShortfall;
         po.requested_refund_cad_cents = 0;
         po.requested_refund_credits = 0;
         po.refund_lock_token = null;
@@ -770,9 +846,11 @@ export function createMockSql(state: MockState) {
         if (piOverride) po.stripe_payment_intent_id = piOverride;
         if (cleanReason !== "") po.refund_reason = cleanReason;
 
-        c.lead_credits = Math.max(0, c.lead_credits - appliedCredits);
+        c.lead_credits = Math.max(0, c.lead_credits - actualDeductedCredits);
+        c.credit_deficit = (c.credit_deficit ?? 0) + unrecoveredShortfall;
         committedDelta = appliedDeltaCents;
-        committedCredits = appliedCredits;
+        committedCredits = actualDeductedCredits;
+        committedShortfall = unrecoveredShortfall;
         updatedBalance = c.lead_credits;
       }
 
@@ -785,29 +863,33 @@ export function createMockSql(state: MockState) {
           dup_refund_id: dupRefund,
           committed_delta_cents: committedDelta,
           committed_credits: committedCredits,
+          committed_shortfall_credits: committedShortfall,
           updated_balance: updatedBalance,
         },
       ];
     }
 
-    // Atomic Stripe dispute lifecycle tracking
+    // Atomic Stripe dispute lifecycle tracking with out-of-order & shortfall protection
     if (q.includes("WITH ins_evt AS") && q.includes("upsert_dispute AS")) {
       const evtId = values[0] !== null && values[0] !== undefined ? String(values[0]) : null;
       const evtType = String(values[1] ?? "");
-      const stripeDisputeId = String(values[4]);
-      const orderId = String(values[5]);
-      const rawAmount = Number(values[6]);
-      const isOpenHoldAction = Boolean(values[7]);
-      const isWonOutcome = Boolean(values[9]);
-      const disputeRecordId = String(values[10]);
-      const cleanChargeId = String(values[12] ?? "");
-      const normalizedStatus = String(values[13] ?? "");
-      const cleanReason = String(values[14] ?? "");
+      const orderId = String(values[4]);
+      const stripeDisputeId = String(values[5]);
+      const eventCreatedAt = Number(values[6] ?? 0);
+      const rawAmount = Number(values[8]);
+      const isNotClosedAction = Boolean(values[9]);
+      const isClosedAction = Boolean(values[10]);
+      const isOpenHoldAction = Boolean(values[12]);
+      const isLostOutcome = Boolean(values[13]);
+      const isWonOutcome = Boolean(values[15]);
+      const disputeRecordId = String(values[17]);
+      const cleanChargeId = String(values[19] ?? "");
+      const normalizedStatus = String(values[20] ?? "");
+      const cleanReason = String(values[21] ?? "");
       const fundsWithdrawnFlag =
-        values[15] === null || values[15] === undefined ? null : Boolean(values[15]);
-      const isClosedAction = Boolean(values[16]);
-      const isLostOutcome = Boolean(values[21]);
-      const piOverride = values[30] ? String(values[30]) : null;
+        values[22] === null || values[22] === undefined ? null : Boolean(values[22]);
+      const action = String(values[24] ?? "updated");
+      const piOverride = values[values.length - 1] ? String(values[values.length - 1]) : null;
 
       let shouldApply = true;
       if (evtId) {
@@ -827,30 +909,58 @@ export function createMockSql(state: MockState) {
       if (!c) return [];
 
       const existingDispute = state.paymentDisputes.get(stripeDisputeId);
+      const prevStatus = existingDispute?.status ?? null;
+      const prevIsTerminal = Boolean(
+        existingDispute?.closed_at ||
+          prevStatus === "won" ||
+          prevStatus === "lost" ||
+          prevStatus === "warning_closed" ||
+          prevStatus === "prevented"
+      );
+      const prevLastEventCreated = existingDispute?.last_event_created ?? 0;
+      const isStaleTimestamp =
+        eventCreatedAt > 0 &&
+        prevLastEventCreated > 0 &&
+        eventCreatedAt < prevLastEventCreated;
+
+      const shouldAdvanceState =
+        shouldApply &&
+        !(prevIsTerminal && isNotClosedAction) &&
+        !(prevIsTerminal && isClosedAction && isStaleTimestamp) &&
+        (!isStaleTimestamp || isClosedAction);
+
       const clampedDisputeCents = Math.min(po.amount_cad_cents, Math.max(0, rawAmount));
       const unrefundedCredits = Math.max(0, po.credits - po.refunded_credits);
+      const prevShortfall = existingDispute?.credit_shortfall ?? 0;
 
-      let creditsToDeduct = 0;
+      let targetHoldCredits = 0;
       if (
         shouldApply &&
-        isOpenHoldAction &&
+        (isOpenHoldAction || isLostOutcome) &&
         po.dispute_credits_held === 0 &&
-        existingDispute?.status !== "won"
+        prevShortfall === 0 &&
+        prevStatus !== "won" &&
+        prevStatus !== "warning_closed" &&
+        prevStatus !== "prevented"
       ) {
-        const target = Math.min(
+        targetHoldCredits = Math.min(
           unrefundedCredits,
           Math.max(
             1,
             Math.round((clampedDisputeCents / Math.max(1, po.amount_cad_cents)) * po.credits)
           )
         );
-        creditsToDeduct = Math.min(c.lead_credits, target);
       }
+
+      const creditsToDeduct = Math.min(c.lead_credits, targetHoldCredits);
+      const shortfallToAdd = Math.max(0, targetHoldCredits - c.lead_credits);
 
       const creditsToRestore =
         shouldApply && isWonOutcome && po.dispute_credits_held > 0
           ? po.dispute_credits_held
           : 0;
+      const shortfallToClear =
+        shouldApply && isWonOutcome && prevShortfall > 0 ? prevShortfall : 0;
 
       let updatedBalance: number | null = null;
       if (shouldApply) {
@@ -862,57 +972,82 @@ export function createMockSql(state: MockState) {
             charge_id: cleanChargeId,
             amount_cad_cents: clampedDisputeCents,
             credits_held: creditsToDeduct,
+            credit_shortfall: shortfallToAdd,
             status: normalizedStatus,
             reason: cleanReason,
             funds_withdrawn: fundsWithdrawnFlag ?? false,
+            last_event_created: eventCreatedAt,
+            last_action: action,
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
             closed_at: isClosedAction ? new Date().toISOString() : null,
           });
         } else {
-          existingDispute.status = normalizedStatus;
-          if (cleanReason !== "") existingDispute.reason = cleanReason;
-          if (cleanChargeId !== "") existingDispute.charge_id = cleanChargeId;
-          if (fundsWithdrawnFlag !== null) {
-            existingDispute.funds_withdrawn = fundsWithdrawnFlag;
+          if (shouldAdvanceState) {
+            existingDispute.status = normalizedStatus;
+            if (cleanReason !== "") existingDispute.reason = cleanReason;
+            if (fundsWithdrawnFlag !== null) {
+              existingDispute.funds_withdrawn = fundsWithdrawnFlag;
+            }
+            existingDispute.last_action = action;
           }
+          if (cleanChargeId !== "") existingDispute.charge_id = cleanChargeId;
           if (isWonOutcome) {
             existingDispute.credits_held = 0;
-          } else if (existingDispute.credits_held === 0 && creditsToDeduct > 0) {
-            existingDispute.credits_held = creditsToDeduct;
+            existingDispute.credit_shortfall = 0;
+          } else {
+            if (existingDispute.credits_held === 0 && creditsToDeduct > 0) {
+              existingDispute.credits_held = creditsToDeduct;
+            }
+            if (existingDispute.credit_shortfall === 0 && shortfallToAdd > 0) {
+              existingDispute.credit_shortfall = shortfallToAdd;
+            }
           }
+          existingDispute.last_event_created = Math.max(prevLastEventCreated, eventCreatedAt);
           existingDispute.updated_at = new Date().toISOString();
-          if (isClosedAction) existingDispute.closed_at = new Date().toISOString();
+          if (isClosedAction && !existingDispute.closed_at) {
+            existingDispute.closed_at = new Date().toISOString();
+          }
         }
 
-        if (isWonOutcome) {
-          po.status = po.refunded_amount_cad_cents > 0 ? "partially_refunded" : "paid";
-          po.disputed_amount_cad_cents = 0;
-          po.dispute_credits_held = 0;
-        } else if (
-          isLostOutcome ||
-          isOpenHoldAction ||
-          po.status === "paid" ||
-          po.status === "refund_requested" ||
-          po.status === "partially_refunded" ||
-          po.status === "disputed"
-        ) {
-          po.status = "disputed";
-          if (po.disputed_amount_cad_cents === 0) {
-            po.disputed_amount_cad_cents = clampedDisputeCents;
+        if (shouldAdvanceState) {
+          if (isWonOutcome) {
+            po.status = po.refunded_amount_cad_cents > 0 ? "partially_refunded" : "paid";
+            po.disputed_amount_cad_cents = 0;
+            po.dispute_credits_held = 0;
+          } else if (
+            isLostOutcome ||
+            isOpenHoldAction ||
+            po.status === "paid" ||
+            po.status === "refund_requested" ||
+            po.status === "partially_refunded" ||
+            po.status === "disputed"
+          ) {
+            po.status = "disputed";
+            if (po.disputed_amount_cad_cents === 0) {
+              po.disputed_amount_cad_cents = clampedDisputeCents;
+            }
+            po.dispute_credits_held += creditsToDeduct;
           }
+          po.dispute_status = normalizedStatus;
+          if (cleanReason !== "") po.dispute_reason = cleanReason;
+          if (isClosedAction && !po.dispute_closed_at) {
+            po.dispute_closed_at = new Date().toISOString();
+          }
+        } else {
           po.dispute_credits_held += creditsToDeduct;
         }
         po.dispute_id = stripeDisputeId;
-        po.dispute_status = normalizedStatus;
-        if (cleanReason !== "") po.dispute_reason = cleanReason;
         if (!po.disputed_at) po.disputed_at = new Date().toISOString();
-        if (isClosedAction) po.dispute_closed_at = new Date().toISOString();
         if (piOverride) po.stripe_payment_intent_id = piOverride;
 
         c.lead_credits = Math.max(
           0,
           c.lead_credits - creditsToDeduct + creditsToRestore
+        );
+        c.credit_deficit = Math.max(
+          0,
+          (c.credit_deficit ?? 0) + shortfallToAdd - shortfallToClear
         );
         updatedBalance = c.lead_credits;
       }
@@ -920,6 +1055,7 @@ export function createMockSql(state: MockState) {
       return [
         {
           should_apply: shouldApply,
+          should_advance_state: shouldAdvanceState,
           credits_to_deduct: creditsToDeduct,
           credits_to_restore: creditsToRestore,
           updated_balance: updatedBalance,

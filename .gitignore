@@ -13,6 +13,7 @@ data/*.db-wal
 .env*
 *.zip
 /hero-direct-source-clean
+/Her0-direct-source-clean
 /hero-direct-src-tests-migrations
 /mobile/node_modules
 /mobile/.expo

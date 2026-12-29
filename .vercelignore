@@ -5,6 +5,7 @@
 /mobile
 /tests
 /hero-direct-source-clean
+/Her0-direct-source-clean
 /hero-direct-src-tests-migrations
 .env*.local
 *.tsbuildinfo

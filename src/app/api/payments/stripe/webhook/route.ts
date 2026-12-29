@@ -440,6 +440,7 @@ export async function POST(request: NextRequest) {
         amountCadCents: dispute.amount,
         reason,
         action,
+        eventCreatedAt: typeof event.created === "number" ? event.created : undefined,
         stripeEvent: { eventId: event.id, eventType: event.type },
       });
 

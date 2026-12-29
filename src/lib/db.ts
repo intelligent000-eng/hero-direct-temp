@@ -128,6 +128,7 @@ export interface AdminContractorDto extends MatchedProPreview {
   dispatchEmail: string;
   dispatchPhone: string;
   leadCredits: number;
+  creditDeficit?: number;
   isDemo: boolean;
 }
 
@@ -142,6 +143,7 @@ export interface PaymentOrderDto {
   amountCadCents: number;
   refundedAmountCadCents: number;
   refundedCredits: number;
+  shortfallCredits?: number;
   requestedRefundCadCents: number;
   requestedRefundCredits: number;
   paymentMethod: PaymentMethodId;
@@ -362,6 +364,7 @@ async function ensureSchema(): Promise<void> {
     await sql`ALTER TABLE contractors ADD COLUMN IF NOT EXISTS dispatch_email TEXT NOT NULL DEFAULT ''`;
     await sql`ALTER TABLE contractors ADD COLUMN IF NOT EXISTS dispatch_phone TEXT NOT NULL DEFAULT ''`;
     await sql`ALTER TABLE contractors ADD COLUMN IF NOT EXISTS lead_credits INTEGER NOT NULL DEFAULT 2`;
+    await sql`ALTER TABLE contractors ADD COLUMN IF NOT EXISTS credit_deficit INTEGER NOT NULL DEFAULT 0`;
     await sql`ALTER TABLE contractors ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT ''`;
     await sql`ALTER TABLE contractors ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE`;
     await sql`ALTER TABLE contractors ADD COLUMN IF NOT EXISTS is_demo BOOLEAN NOT NULL DEFAULT FALSE`;
@@ -502,6 +505,7 @@ async function ensureSchema(): Promise<void> {
     await sql`ALTER TABLE payment_orders ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ`;
     await sql`ALTER TABLE payment_orders ADD COLUMN IF NOT EXISTS refunded_amount_cad_cents INTEGER NOT NULL DEFAULT 0`;
     await sql`ALTER TABLE payment_orders ADD COLUMN IF NOT EXISTS refunded_credits INTEGER NOT NULL DEFAULT 0`;
+    await sql`ALTER TABLE payment_orders ADD COLUMN IF NOT EXISTS shortfall_credits INTEGER NOT NULL DEFAULT 0`;
     await sql`ALTER TABLE payment_orders ADD COLUMN IF NOT EXISTS requested_refund_cad_cents INTEGER NOT NULL DEFAULT 0`;
     await sql`ALTER TABLE payment_orders ADD COLUMN IF NOT EXISTS requested_refund_credits INTEGER NOT NULL DEFAULT 0`;
     await sql`ALTER TABLE payment_orders ADD COLUMN IF NOT EXISTS dispute_id TEXT`;
@@ -531,7 +535,22 @@ async function ensureSchema(): Promise<void> {
     `;
 
     await sql`
-      CREATE INDEX IF NOT EXISTS idx_payment_orders_stripe_payment_intent
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1
+          FROM pg_class c
+          JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE c.relname = 'idx_payment_orders_stripe_payment_intent'
+            AND NOT i.indisunique
+        ) THEN
+          DROP INDEX idx_payment_orders_stripe_payment_intent;
+        END IF;
+      END $$;
+    `;
+
+    await sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_orders_stripe_payment_intent
       ON payment_orders (stripe_payment_intent_id)
       WHERE stripe_payment_intent_id IS NOT NULL
     `;
@@ -543,11 +562,14 @@ async function ensureSchema(): Promise<void> {
         stripe_refund_id TEXT UNIQUE,
         amount_cad_cents INTEGER NOT NULL CHECK (amount_cad_cents > 0),
         credits_deducted INTEGER NOT NULL CHECK (credits_deducted >= 0),
+        credit_shortfall INTEGER NOT NULL DEFAULT 0 CHECK (credit_shortfall >= 0),
         source TEXT NOT NULL,
         reason TEXT NOT NULL DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `;
+
+    await sql`ALTER TABLE payment_refunds ADD COLUMN IF NOT EXISTS credit_shortfall INTEGER NOT NULL DEFAULT 0`;
 
     await sql`
       CREATE INDEX IF NOT EXISTS idx_payment_refunds_order
@@ -562,14 +584,21 @@ async function ensureSchema(): Promise<void> {
         charge_id TEXT NOT NULL DEFAULT '',
         amount_cad_cents INTEGER NOT NULL CHECK (amount_cad_cents >= 0),
         credits_held INTEGER NOT NULL DEFAULT 0 CHECK (credits_held >= 0),
+        credit_shortfall INTEGER NOT NULL DEFAULT 0 CHECK (credit_shortfall >= 0),
         status TEXT NOT NULL,
         reason TEXT NOT NULL DEFAULT '',
         funds_withdrawn BOOLEAN NOT NULL DEFAULT FALSE,
+        last_event_created BIGINT NOT NULL DEFAULT 0,
+        last_action TEXT NOT NULL DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         closed_at TIMESTAMPTZ
       )
     `;
+
+    await sql`ALTER TABLE payment_disputes ADD COLUMN IF NOT EXISTS credit_shortfall INTEGER NOT NULL DEFAULT 0`;
+    await sql`ALTER TABLE payment_disputes ADD COLUMN IF NOT EXISTS last_event_created BIGINT NOT NULL DEFAULT 0`;
+    await sql`ALTER TABLE payment_disputes ADD COLUMN IF NOT EXISTS last_action TEXT NOT NULL DEFAULT ''`;
 
     await sql`
       CREATE INDEX IF NOT EXISTS idx_payment_disputes_order
@@ -622,6 +651,21 @@ async function ensureSchema(): Promise<void> {
             AND disputed_amount_cad_cents <= amount_cad_cents
             AND dispute_credits_held >= 0
             AND dispute_credits_held <= credits
+          );
+        END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'chk_contractors_credit_deficit_nonneg'
+        ) THEN
+          ALTER TABLE contractors
+          ADD CONSTRAINT chk_contractors_credit_deficit_nonneg CHECK (credit_deficit >= 0);
+        END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'chk_payment_orders_shortfall_bounds'
+        ) THEN
+          ALTER TABLE payment_orders
+          ADD CONSTRAINT chk_payment_orders_shortfall_bounds CHECK (
+            shortfall_credits >= 0
+            AND shortfall_credits <= credits
           );
         END IF;
       END $$;
@@ -691,6 +735,50 @@ async function ensureSchema(): Promise<void> {
     await sql`
       CREATE INDEX IF NOT EXISTS idx_site_visits_time_path
       ON site_visits (visited_at DESC, path)
+    `;
+
+    // Fail-closed Row Level Security across all application tables (HD-006)
+    await sql`
+      DO $$
+      DECLARE
+        tbl TEXT;
+        pol TEXT;
+        r TEXT;
+      BEGIN
+        FOREACH tbl IN ARRAY ARRAY[
+          'contractors',
+          'leads',
+          'homeowners',
+          'lead_claims',
+          'contractor_applications',
+          'email_verification_codes',
+          'notifications_log',
+          'payment_orders',
+          'payment_refunds',
+          'payment_disputes',
+          'stripe_webhook_events',
+          'application_documents',
+          'site_visits'
+        ]
+        LOOP
+          EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
+          pol := 'deny_all_public_' || tbl;
+          EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol, tbl);
+          EXECUTE format(
+            'CREATE POLICY %I ON public.%I AS RESTRICTIVE FOR ALL TO PUBLIC USING (FALSE) WITH CHECK (FALSE)',
+            pol,
+            tbl
+          );
+        END LOOP;
+
+        FOREACH r IN ARRAY ARRAY['anon', 'authenticated']
+        LOOP
+          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+            EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', r);
+            EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', r);
+          END IF;
+        END LOOP;
+      END $$;
     `;
 
     const contractorCountRows = (await sql`
@@ -1139,18 +1227,34 @@ export async function claimLeadSlotInDb(
   }
 
   const contractorRows = (await sql`
-    SELECT id, business_name, lead_credits
-    FROM contractors
-    WHERE id = ${contractorId} AND status = 'verified'
+    SELECT
+      c.id,
+      c.business_name,
+      c.lead_credits,
+      COALESCE((
+        SELECT SUM(po.requested_refund_credits)::int
+        FROM payment_orders po
+        WHERE po.contractor_id = c.id AND po.status = 'refund_requested'
+      ), 0) AS reserved_refund_credits
+    FROM contractors c
+    WHERE c.id = ${contractorId} AND c.status = 'verified'
     LIMIT 1
-  `) as { id: string; business_name: string; lead_credits: number }[];
+  `) as {
+    id: string;
+    business_name: string;
+    lead_credits: number;
+    reserved_refund_credits: number;
+  }[];
 
   const contractor = contractorRows[0];
   if (!contractor) {
     return { status: "not_found" };
   }
 
-  const currentCredits = Number(contractor.lead_credits ?? 0);
+  const currentCredits = Math.max(
+    0,
+    Number(contractor.lead_credits ?? 0) - Number(contractor.reserved_refund_credits ?? 0)
+  );
   if (currentCredits < 1) {
     const current = (
       await listLeadsFromDb({ unlockedForContractorId: contractorId })
@@ -1174,7 +1278,13 @@ export async function claimLeadSlotInDb(
         WHERE l.id = ${leadId}
           AND c.id = ${contractor.id}
           AND c.status = 'verified'
-          AND c.lead_credits >= 1
+          AND (
+            c.lead_credits - COALESCE((
+              SELECT SUM(po.requested_refund_credits)::int
+              FROM payment_orders po
+              WHERE po.contractor_id = c.id AND po.status = 'refund_requested'
+            ), 0)
+          ) >= 1
           AND (SELECT COUNT(*)::int FROM lead_claims WHERE lead_id = ${leadId}) < LEAST(l.max_cap, 3)
         ON CONFLICT (lead_id, contractor_id) DO NOTHING
         RETURNING contractor_id
@@ -2378,6 +2488,7 @@ interface RawPaymentOrderRow {
   refund_reason?: string;
   refunded_amount_cad_cents?: number;
   refunded_credits?: number;
+  shortfall_credits?: number;
   requested_refund_cad_cents?: number;
   requested_refund_credits?: number;
   dispute_id?: string | null;
@@ -2406,6 +2517,7 @@ function mapPaymentOrderRow(r: RawPaymentOrderRow): PaymentOrderDto {
     amountCadCents: Number(r.amount_cad_cents),
     refundedAmountCadCents: Number(r.refunded_amount_cad_cents ?? 0),
     refundedCredits: Number(r.refunded_credits ?? 0),
+    shortfallCredits: Number(r.shortfall_credits ?? 0),
     requestedRefundCadCents: Number(r.requested_refund_cad_cents ?? 0),
     requestedRefundCredits: Number(r.requested_refund_credits ?? 0),
     paymentMethod: r.payment_method as PaymentMethodId,
@@ -3215,7 +3327,8 @@ export async function markPaymentOrderPaidInDb(params: {
           RETURNING payment_orders.contractor_id, payment_orders.credits
         )
         UPDATE contractors
-        SET lead_credits = contractors.lead_credits + mark_paid.credits
+        SET lead_credits = contractors.lead_credits + GREATEST(0, mark_paid.credits - COALESCE(contractors.credit_deficit, 0)),
+            credit_deficit = GREATEST(0, COALESCE(contractors.credit_deficit, 0) - mark_paid.credits)
         FROM mark_paid
         WHERE contractors.id = mark_paid.contractor_id
           AND contractors.status = 'verified'
@@ -3245,7 +3358,8 @@ export async function markPaymentOrderPaidInDb(params: {
           RETURNING payment_orders.contractor_id, payment_orders.credits
         )
         UPDATE contractors
-        SET lead_credits = contractors.lead_credits + mark_paid.credits
+        SET lead_credits = contractors.lead_credits + GREATEST(0, mark_paid.credits - COALESCE(contractors.credit_deficit, 0)),
+            credit_deficit = GREATEST(0, COALESCE(contractors.credit_deficit, 0) - mark_paid.credits)
         FROM mark_paid
         WHERE contractors.id = mark_paid.contractor_id
           AND contractors.status = 'verified'
@@ -3345,7 +3459,18 @@ export async function requestPaymentOrderRefundInDb(
   await ensureSchema();
   const sql = getSql();
   const existingRows = (await sql`
-    SELECT po.*, c.business_name, c.dispatch_email, c.lead_credits AS contractor_credits
+    SELECT
+      po.*,
+      c.business_name,
+      c.dispatch_email,
+      c.lead_credits AS contractor_credits,
+      COALESCE((
+        SELECT SUM(po2.requested_refund_credits)::int
+        FROM payment_orders po2
+        WHERE po2.contractor_id = c.id
+          AND po2.status = 'refund_requested'
+          AND po2.id <> po.id
+      ), 0) AS other_reserved_credits
     FROM payment_orders po
     JOIN contractors c ON c.id = po.contractor_id
     WHERE po.id = ${orderId}
@@ -3353,7 +3478,10 @@ export async function requestPaymentOrderRefundInDb(
       AND c.status = 'verified'
       AND po.status IN ('paid', 'partially_refunded')
     LIMIT 1
-  `) as (RawPaymentOrderRow & { contractor_credits: number })[];
+  `) as (RawPaymentOrderRow & {
+    contractor_credits: number;
+    other_reserved_credits: number;
+  })[];
 
   const row = existingRows[0];
   if (!row) return null;
@@ -3365,7 +3493,10 @@ export async function requestPaymentOrderRefundInDb(
     0,
     Number(row.credits) - Number(row.refunded_credits ?? 0)
   );
-  const availableBalance = Number(row.contractor_credits ?? 0);
+  const availableBalance = Math.max(
+    0,
+    Number(row.contractor_credits ?? 0) - Number(row.other_reserved_credits ?? 0)
+  );
   if (remainingCents <= 0) return null;
 
   const reqCents =
@@ -3480,6 +3611,7 @@ export async function markPaymentOrderRefundedInDb(params: {
   newCredits: number;
   refundedDeltaCents: number;
   deductedCredits: number;
+  shortfallCredits: number;
   alreadyRefunded: boolean;
 } | null> {
   await ensureSchema();
@@ -3578,6 +3710,8 @@ export async function markPaymentOrderRefundedInDb(params: {
       eligibility AS (
         SELECT
           *,
+          LEAST(contractor_balance, applied_credits) AS actual_deducted_credits,
+          GREATEST(0, applied_credits - contractor_balance) AS unrecovered_shortfall_credits,
           (${allowShortfall}::boolean OR applied_credits <= contractor_balance) AS shortfall_ok,
           CASE
             WHEN is_full_after THEN 'refunded'
@@ -3587,14 +3721,15 @@ export async function markPaymentOrderRefundedInDb(params: {
       ),
       ins_refund AS (
         INSERT INTO payment_refunds (
-          id, order_id, stripe_refund_id, amount_cad_cents, credits_deducted, source, reason
+          id, order_id, stripe_refund_id, amount_cad_cents, credits_deducted, credit_shortfall, source, reason
         )
         SELECT
           ${refundRecordId},
           order_id,
           ${params.stripeRefundId ?? null}::text,
           applied_delta_cents,
-          applied_credits,
+          actual_deducted_credits,
+          unrecovered_shortfall_credits,
           ${source},
           ${cleanReason}
         FROM eligibility
@@ -3602,14 +3737,15 @@ export async function markPaymentOrderRefundedInDb(params: {
           AND applied_delta_cents > 0
           AND shortfall_ok
         ON CONFLICT (stripe_refund_id) DO NOTHING
-        RETURNING order_id, amount_cad_cents, credits_deducted
+        RETURNING order_id, amount_cad_cents, credits_deducted, credit_shortfall
       ),
       mark_refunded AS (
         UPDATE payment_orders
         SET status = eligibility.next_status,
             refunded_at = NOW(),
             refunded_amount_cad_cents = COALESCE(refunded_amount_cad_cents, 0) + ins_refund.amount_cad_cents,
-            refunded_credits = COALESCE(refunded_credits, 0) + ins_refund.credits_deducted,
+            refunded_credits = COALESCE(refunded_credits, 0) + ins_refund.credits_deducted + ins_refund.credit_shortfall,
+            shortfall_credits = COALESCE(shortfall_credits, 0) + ins_refund.credit_shortfall,
             requested_refund_cad_cents = 0,
             requested_refund_credits = 0,
             refund_lock_token = NULL,
@@ -3620,11 +3756,12 @@ export async function markPaymentOrderRefundedInDb(params: {
         FROM ins_refund, eligibility
         WHERE payment_orders.id = ins_refund.order_id
           AND payment_orders.status IN ('paid', 'refund_requested', 'partially_refunded')
-        RETURNING payment_orders.contractor_id, ins_refund.amount_cad_cents, ins_refund.credits_deducted
+        RETURNING payment_orders.contractor_id, ins_refund.amount_cad_cents, ins_refund.credits_deducted, ins_refund.credit_shortfall
       ),
       upd_contractor AS (
         UPDATE contractors
-        SET lead_credits = GREATEST(contractors.lead_credits - mark_refunded.credits_deducted, 0)
+        SET lead_credits = GREATEST(contractors.lead_credits - mark_refunded.credits_deducted, 0),
+            credit_deficit = COALESCE(contractors.credit_deficit, 0) + mark_refunded.credit_shortfall
         FROM mark_refunded
         WHERE contractors.id = mark_refunded.contractor_id
         RETURNING contractors.lead_credits
@@ -3637,6 +3774,7 @@ export async function markPaymentOrderRefundedInDb(params: {
         e.dup_refund_id,
         COALESCE((SELECT amount_cad_cents FROM mark_refunded LIMIT 1), 0) AS committed_delta_cents,
         COALESCE((SELECT credits_deducted FROM mark_refunded LIMIT 1), 0) AS committed_credits,
+        COALESCE((SELECT credit_shortfall FROM mark_refunded LIMIT 1), 0) AS committed_shortfall_credits,
         (SELECT lead_credits FROM upd_contractor LIMIT 1) AS updated_balance
       FROM eligibility e
     `,
@@ -3650,6 +3788,7 @@ export async function markPaymentOrderRefundedInDb(params: {
       dup_refund_id: boolean;
       committed_delta_cents: number;
       committed_credits: number;
+      committed_shortfall_credits: number;
       updated_balance: number | null;
     }[],
   ];
@@ -3672,12 +3811,14 @@ export async function markPaymentOrderRefundedInDb(params: {
 
   const committedDelta = Number(summary?.committed_delta_cents ?? 0);
   const committedCredits = Number(summary?.committed_credits ?? 0);
+  const committedShortfall = Number(summary?.committed_shortfall_credits ?? 0);
 
   return {
     order: mapPaymentOrderRow(refreshed[0]),
     newCredits: Number(summary?.updated_balance ?? refreshed[0].lead_credits ?? 0),
     refundedDeltaCents: committedDelta,
     deductedCredits: committedCredits,
+    shortfallCredits: committedShortfall,
     alreadyRefunded: committedDelta === 0,
   };
 }
@@ -3692,6 +3833,7 @@ export async function applyStripeDisputeEventInDb(params: {
   amountCadCents: number;
   reason?: string;
   action: "created" | "updated" | "funds_withdrawn" | "funds_reinstated" | "closed";
+  eventCreatedAt?: number;
   stripeEvent?: { eventId: string; eventType: string };
 }): Promise<{
   order: PaymentOrderDto;
@@ -3699,6 +3841,7 @@ export async function applyStripeDisputeEventInDb(params: {
   creditsDelta: number;
   disputeStatus: string;
   duplicateEvent?: boolean;
+  staleEventIgnored?: boolean;
 } | null> {
   await ensureSchema();
   const sql = getSql();
@@ -3714,6 +3857,10 @@ export async function applyStripeDisputeEventInDb(params: {
   const cleanReason = (params.reason ?? "").trim();
   const cleanChargeId = (params.chargeId ?? "").trim();
   const normalizedDisputeStatus = params.disputeStatus.trim().toLowerCase();
+  const eventCreatedAt =
+    typeof params.eventCreatedAt === "number" && Number.isFinite(params.eventCreatedAt)
+      ? Math.max(0, Math.floor(params.eventCreatedAt))
+      : 0;
   const isWonOutcome =
     params.action === "closed" &&
     (normalizedDisputeStatus === "won" ||
@@ -3759,42 +3906,80 @@ export async function applyStripeDisputeEventInDb(params: {
           COALESCE(po.dispute_credits_held, 0) AS prev_held_credits,
           c.lead_credits AS contractor_balance,
           eg.should_apply,
-          (SELECT status FROM payment_disputes WHERE stripe_dispute_id = ${params.stripeDisputeId} LIMIT 1) AS prev_dispute_status
+          pd.status AS prev_dispute_status,
+          pd.closed_at AS prev_closed_at,
+          COALESCE(pd.last_event_created, 0) AS prev_last_event_created,
+          COALESCE(pd.credit_shortfall, 0) AS prev_dispute_shortfall
         FROM evt_guard eg
         JOIN payment_orders po ON po.id = ${row.id}
         JOIN contractors c ON c.id = po.contractor_id
+        LEFT JOIN payment_disputes pd ON pd.stripe_dispute_id = ${params.stripeDisputeId}
+      ),
+      ordering AS (
+        SELECT
+          *,
+          (
+            prev_closed_at IS NOT NULL
+            OR COALESCE(prev_dispute_status, '') IN ('won', 'lost', 'warning_closed', 'prevented')
+          ) AS prev_is_terminal,
+          (
+            ${eventCreatedAt}::bigint > 0
+            AND prev_last_event_created > 0
+            AND ${eventCreatedAt}::bigint < prev_last_event_created
+          ) AS is_stale_timestamp
+        FROM state_snapshot
       ),
       hold_calc AS (
         SELECT
           *,
           LEAST(amount_cad_cents, GREATEST(0, ${Math.round(params.amountCadCents)})) AS clamped_dispute_cents,
           GREATEST(0, credits - refunded_credits) AS unrefunded_credits,
+          (
+            should_apply
+            AND NOT (prev_is_terminal AND ${params.action !== "closed"}::boolean)
+            AND NOT (prev_is_terminal AND ${params.action === "closed"}::boolean AND is_stale_timestamp)
+            AND (NOT is_stale_timestamp OR ${params.action === "closed"}::boolean)
+          ) AS should_advance_state,
           CASE
             WHEN NOT should_apply THEN 0
-            WHEN ${isOpenHoldAction}::boolean AND prev_held_credits = 0 AND prev_dispute_status IS DISTINCT FROM 'won' THEN
+            WHEN (${isOpenHoldAction}::boolean OR ${isLostOutcome}::boolean)
+              AND prev_held_credits = 0
+              AND prev_dispute_shortfall = 0
+              AND COALESCE(prev_dispute_status, '') NOT IN ('won', 'warning_closed', 'prevented')
+            THEN
               LEAST(
-                contractor_balance,
-                LEAST(
-                  GREATEST(0, credits - refunded_credits),
-                  GREATEST(
-                    1,
-                    ROUND((LEAST(amount_cad_cents, GREATEST(0, ${Math.round(params.amountCadCents)}))::numeric / GREATEST(1, amount_cad_cents)) * credits)::int
-                  )
+                GREATEST(0, credits - refunded_credits),
+                GREATEST(
+                  1,
+                  ROUND((LEAST(amount_cad_cents, GREATEST(0, ${Math.round(params.amountCadCents)}))::numeric / GREATEST(1, amount_cad_cents)) * credits)::int
                 )
               )
             ELSE 0
-          END AS credits_to_deduct,
+          END AS target_hold_credits,
           CASE
             WHEN NOT should_apply THEN 0
             WHEN ${isWonOutcome}::boolean AND prev_held_credits > 0 THEN prev_held_credits
             ELSE 0
-          END AS credits_to_restore
-        FROM state_snapshot
+          END AS credits_to_restore,
+          CASE
+            WHEN NOT should_apply THEN 0
+            WHEN ${isWonOutcome}::boolean AND prev_dispute_shortfall > 0 THEN prev_dispute_shortfall
+            ELSE 0
+          END AS shortfall_to_clear
+        FROM ordering
+      ),
+      split_hold AS (
+        SELECT
+          *,
+          LEAST(contractor_balance, target_hold_credits) AS credits_to_deduct,
+          GREATEST(0, target_hold_credits - contractor_balance) AS shortfall_to_add
+        FROM hold_calc
       ),
       upsert_dispute AS (
         INSERT INTO payment_disputes (
           id, order_id, stripe_dispute_id, charge_id, amount_cad_cents,
-          credits_held, status, reason, funds_withdrawn, created_at, updated_at, closed_at
+          credits_held, credit_shortfall, status, reason, funds_withdrawn,
+          last_event_created, last_action, created_at, updated_at, closed_at
         )
         SELECT
           ${disputeRecordId},
@@ -3803,68 +3988,115 @@ export async function applyStripeDisputeEventInDb(params: {
           ${cleanChargeId},
           clamped_dispute_cents,
           credits_to_deduct,
+          shortfall_to_add,
           ${normalizedDisputeStatus},
           ${cleanReason},
           COALESCE(${fundsWithdrawnFlag}::boolean, FALSE),
+          ${eventCreatedAt}::bigint,
+          ${params.action},
           NOW(),
           NOW(),
           CASE WHEN ${params.action === "closed"}::boolean THEN NOW() ELSE NULL END
-        FROM hold_calc
+        FROM split_hold
         WHERE should_apply
         ON CONFLICT (stripe_dispute_id) DO UPDATE SET
-          status = EXCLUDED.status,
-          reason = CASE WHEN EXCLUDED.reason <> '' THEN EXCLUDED.reason ELSE payment_disputes.reason END,
+          status = CASE
+            WHEN (payment_disputes.closed_at IS NOT NULL OR payment_disputes.status IN ('won', 'lost', 'warning_closed', 'prevented'))
+              AND ${params.action !== "closed"}::boolean THEN payment_disputes.status
+            WHEN (${eventCreatedAt}::bigint > 0 AND payment_disputes.last_event_created > 0 AND ${eventCreatedAt}::bigint < payment_disputes.last_event_created AND ${params.action !== "closed"}::boolean) THEN payment_disputes.status
+            ELSE EXCLUDED.status
+          END,
+          reason = CASE
+            WHEN (payment_disputes.closed_at IS NOT NULL OR payment_disputes.status IN ('won', 'lost', 'warning_closed', 'prevented'))
+              AND ${params.action !== "closed"}::boolean THEN payment_disputes.reason
+            WHEN (${eventCreatedAt}::bigint > 0 AND payment_disputes.last_event_created > 0 AND ${eventCreatedAt}::bigint < payment_disputes.last_event_created AND ${params.action !== "closed"}::boolean) THEN payment_disputes.reason
+            WHEN EXCLUDED.reason <> '' THEN EXCLUDED.reason
+            ELSE payment_disputes.reason
+          END,
           charge_id = CASE WHEN EXCLUDED.charge_id <> '' THEN EXCLUDED.charge_id ELSE payment_disputes.charge_id END,
-          funds_withdrawn = COALESCE(${fundsWithdrawnFlag}::boolean, payment_disputes.funds_withdrawn),
+          funds_withdrawn = CASE
+            WHEN (payment_disputes.closed_at IS NOT NULL OR payment_disputes.status IN ('won', 'lost', 'warning_closed', 'prevented'))
+              AND ${params.action !== "closed"}::boolean THEN payment_disputes.funds_withdrawn
+            WHEN (${eventCreatedAt}::bigint > 0 AND payment_disputes.last_event_created > 0 AND ${eventCreatedAt}::bigint < payment_disputes.last_event_created AND ${params.action !== "closed"}::boolean) THEN payment_disputes.funds_withdrawn
+            ELSE COALESCE(${fundsWithdrawnFlag}::boolean, payment_disputes.funds_withdrawn)
+          END,
           credits_held = CASE
             WHEN ${isWonOutcome}::boolean THEN 0
             WHEN payment_disputes.credits_held = 0 AND EXCLUDED.credits_held > 0 THEN EXCLUDED.credits_held
             ELSE payment_disputes.credits_held
           END,
+          credit_shortfall = CASE
+            WHEN ${isWonOutcome}::boolean THEN 0
+            WHEN payment_disputes.credit_shortfall = 0 AND EXCLUDED.credit_shortfall > 0 THEN EXCLUDED.credit_shortfall
+            ELSE payment_disputes.credit_shortfall
+          END,
+          last_event_created = GREATEST(COALESCE(payment_disputes.last_event_created, 0), ${eventCreatedAt}::bigint),
+          last_action = CASE
+            WHEN (payment_disputes.closed_at IS NOT NULL OR payment_disputes.status IN ('won', 'lost', 'warning_closed', 'prevented'))
+              AND ${params.action !== "closed"}::boolean THEN payment_disputes.last_action
+            WHEN (${eventCreatedAt}::bigint > 0 AND payment_disputes.last_event_created > 0 AND ${eventCreatedAt}::bigint < payment_disputes.last_event_created AND ${params.action !== "closed"}::boolean) THEN payment_disputes.last_action
+            ELSE EXCLUDED.last_action
+          END,
           updated_at = NOW(),
-          closed_at = CASE WHEN ${params.action === "closed"}::boolean THEN NOW() ELSE payment_disputes.closed_at END
+          closed_at = CASE
+            WHEN ${params.action === "closed"}::boolean THEN COALESCE(payment_disputes.closed_at, NOW())
+            ELSE payment_disputes.closed_at
+          END
         RETURNING order_id
       ),
       upd_order AS (
         UPDATE payment_orders
         SET status = CASE
+              WHEN NOT hc.should_advance_state THEN payment_orders.status
               WHEN ${isWonOutcome}::boolean THEN
                 CASE WHEN payment_orders.refunded_amount_cad_cents > 0 THEN 'partially_refunded' ELSE 'paid' END
               WHEN ${isLostOutcome}::boolean OR ${isOpenHoldAction}::boolean OR payment_orders.status IN ('paid', 'refund_requested', 'partially_refunded', 'disputed') THEN 'disputed'
               ELSE payment_orders.status
             END,
             dispute_id = ${params.stripeDisputeId},
-            dispute_status = ${normalizedDisputeStatus},
+            dispute_status = CASE
+              WHEN NOT hc.should_advance_state THEN payment_orders.dispute_status
+              ELSE ${normalizedDisputeStatus}
+            END,
             disputed_amount_cad_cents = CASE
-              WHEN ${isWonOutcome}::boolean THEN 0
+              WHEN hc.should_advance_state AND ${isWonOutcome}::boolean THEN 0
               WHEN payment_orders.disputed_amount_cad_cents > 0 THEN payment_orders.disputed_amount_cad_cents
-              ELSE hc.clamped_dispute_cents
+              WHEN hc.should_advance_state THEN hc.clamped_dispute_cents
+              ELSE payment_orders.disputed_amount_cad_cents
             END,
             dispute_credits_held = CASE
-              WHEN ${isWonOutcome}::boolean THEN 0
+              WHEN hc.should_advance_state AND ${isWonOutcome}::boolean THEN 0
               ELSE payment_orders.dispute_credits_held + hc.credits_to_deduct
             END,
-            dispute_reason = CASE WHEN ${cleanReason} <> '' THEN ${cleanReason} ELSE payment_orders.dispute_reason END,
+            dispute_reason = CASE
+              WHEN hc.should_advance_state AND ${cleanReason} <> '' THEN ${cleanReason}
+              ELSE payment_orders.dispute_reason
+            END,
             disputed_at = COALESCE(payment_orders.disputed_at, NOW()),
-            dispute_closed_at = CASE WHEN ${params.action === "closed"}::boolean THEN NOW() ELSE payment_orders.dispute_closed_at END,
+            dispute_closed_at = CASE
+              WHEN hc.should_advance_state AND ${params.action === "closed"}::boolean THEN COALESCE(payment_orders.dispute_closed_at, NOW())
+              ELSE payment_orders.dispute_closed_at
+            END,
             stripe_payment_intent_id = COALESCE(${params.stripePaymentIntentId ?? null}::text, payment_orders.stripe_payment_intent_id)
-        FROM upsert_dispute, hold_calc hc
+        FROM upsert_dispute, split_hold hc
         WHERE payment_orders.id = upsert_dispute.order_id
         RETURNING payment_orders.contractor_id
       ),
       upd_contractor AS (
         UPDATE contractors
-        SET lead_credits = GREATEST(0, contractors.lead_credits - hc.credits_to_deduct + hc.credits_to_restore)
-        FROM upd_order, hold_calc hc
+        SET lead_credits = GREATEST(0, contractors.lead_credits - hc.credits_to_deduct + hc.credits_to_restore),
+            credit_deficit = GREATEST(0, COALESCE(contractors.credit_deficit, 0) + hc.shortfall_to_add - hc.shortfall_to_clear)
+        FROM upd_order, split_hold hc
         WHERE contractors.id = upd_order.contractor_id
         RETURNING contractors.lead_credits
       )
       SELECT
         hc.should_apply,
+        hc.should_advance_state,
         hc.credits_to_deduct,
         hc.credits_to_restore,
         (SELECT lead_credits FROM upd_contractor LIMIT 1) AS updated_balance
-      FROM hold_calc hc
+      FROM split_hold hc
     `,
   ])) as [
     unknown[],
@@ -3872,6 +4104,7 @@ export async function applyStripeDisputeEventInDb(params: {
     unknown[],
     {
       should_apply: boolean;
+      should_advance_state: boolean;
       credits_to_deduct: number;
       credits_to_restore: number;
       updated_balance: number | null;
@@ -3895,8 +4128,9 @@ export async function applyStripeDisputeEventInDb(params: {
     order: mapPaymentOrderRow(refreshed[0]),
     newCredits: Number(summary?.updated_balance ?? refreshed[0].lead_credits ?? 0),
     creditsDelta,
-    disputeStatus: normalizedDisputeStatus,
+    disputeStatus: refreshed[0].dispute_status ?? normalizedDisputeStatus,
     duplicateEvent: summary ? !summary.should_apply : false,
+    staleEventIgnored: summary ? Boolean(summary.should_apply && !summary.should_advance_state) : false,
   };
 }
 
@@ -3906,12 +4140,21 @@ export async function adjustContractorCreditsInDb(
 ): Promise<number | null> {
   await ensureSchema();
   const sql = getSql();
-  const rows = (await sql`
-    UPDATE contractors
-    SET lead_credits = GREATEST(lead_credits + ${delta}, 0)
-    WHERE id = ${contractorId}
-    RETURNING lead_credits
-  `) as { lead_credits: number }[];
+  const rows =
+    delta > 0
+      ? ((await sql`
+          UPDATE contractors
+          SET lead_credits = lead_credits + GREATEST(0, ${delta} - COALESCE(credit_deficit, 0)),
+              credit_deficit = GREATEST(0, COALESCE(credit_deficit, 0) - ${delta})
+          WHERE id = ${contractorId}
+          RETURNING lead_credits
+        `) as { lead_credits: number }[])
+      : ((await sql`
+          UPDATE contractors
+          SET lead_credits = GREATEST(lead_credits + ${delta}, 0)
+          WHERE id = ${contractorId}
+          RETURNING lead_credits
+        `) as { lead_credits: number }[]);
   return rows[0] ? Number(rows[0].lead_credits) : null;
 }
 
